@@ -26,6 +26,12 @@ dependencies = [
     "rioxarray",
 ]
 
+[project.optional-dependencies]
+quality = [
+    "matplotlib",
+    "pytest",
+]
+
 [tool.setuptools]
 packages = [
     "environmentcma",

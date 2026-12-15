@@ -93,6 +93,12 @@ def sample_raster_at_points(
 
 
 def _add_utm_columns(df, *, x_column, y_column, crs_column, source_crs):
+    """Add metric projected coordinates (UTM, with UPS polar fallback).
+
+    The helper and default column names retain ``utm`` for compatibility.
+    Consumers must use the CRS recorded in ``crs_column`` rather than assuming
+    that every row is in a UTM CRS.
+    """
     from pyproj import CRS, Transformer
 
     source = CRS.from_user_input(source_crs)
@@ -175,7 +181,9 @@ def annotate_trajectory_collection_with_terrain(
 
     The returned trajectory collection keeps the same trajectories and original
     columns as the input, with terrain columns appended. Set ``add_utm=True`` to
-    also append UTM coordinates and the CRS used for those coordinates.
+    also append metric projected coordinates and their CRS. UTM is used where
+    defined and UPS is used for polar trajectories. The legacy ``utm_*``
+    column names are retained in either case.
     """
     import pandas as pd
 
@@ -268,7 +276,8 @@ def fetch_landcover_data(bbox, output_filename="landcover_aoi.tif"):
     bbox
         Bounding box as ``(min_lon, min_lat, max_lon, max_lat)`` in EPSG:4326.
     output_filename
-        GeoTIFF output path. The saved raster is reprojected to the local UTM zone.
+        GeoTIFF output path. The saved raster is reprojected to local UTM, or
+        to UPS when the bounding box reaches a polar cap.
     """
     import planetary_computer
     import rioxarray
@@ -306,7 +315,7 @@ def fetch_landcover_data(bbox, output_filename="landcover_aoi.tif"):
         clipped_xds.rio.to_raster(output_filename, compress="LZW", dtype="uint8")
         print(f"Landcover data saved to {output_filename}")
 
-        print("Reprojecting to UTM zone...")
+        print("Reprojecting to local UTM/UPS CRS...")
         reproject_to_utm(output_filename, output_filename)
         return output_filename
 
@@ -324,7 +333,15 @@ def landcover_to_discrete_txt(
     max_lon,
     max_lat,
     output="terrain.txt",
-) -> tuple[int, tuple[float, float, float, float]] | None:
+    *,
+    target_crs=None,
+    projected_bbox=None,
+) -> tuple[object, tuple[float, float, float, float]] | None:
+    """Sample terrain at grid nodes in an optional custom CRS and bounds.
+
+    Without explicit CRS/bounds, retain the legacy raster-CRS sampling path.
+    """
+    import numpy as np
     import rasterio
 
     if os.path.exists(output):
@@ -333,6 +350,33 @@ def landcover_to_discrete_txt(
         bbox_lonlat = (min_lon, min_lat, max_lon, max_lat)
 
         with rasterio.open(file_path) as src:
+            if target_crs is not None or projected_bbox is not None:
+                if target_crs is None or projected_bbox is None:
+                    raise ValueError("target_crs and projected_bbox must be supplied together")
+                from pyproj import CRS, Transformer
+                from .crs import grid_shape_from_bbox
+
+                grid_shape_from_bbox(projected_bbox, 1)
+                if res_x < 1 or res_y < 1:
+                    raise ValueError("grid dimensions must be positive")
+                target = CRS.from_user_input(target_crs)
+                transform = Transformer.from_crs(target, src.crs, always_xy=True)
+                xmin, ymin, xmax, ymax = projected_bbox
+                xs = np.linspace(xmin, xmax, res_x) if res_x > 1 else np.array([(xmin + xmax) / 2])
+                ys = np.linspace(ymax, ymin, res_y) if res_y > 1 else np.array([(ymin + ymax) / 2])
+                # Read once rather than issuing one raster read per grid cell.
+                data = src.read(1)
+                with open(output, "w") as target_file:
+                    for y in ys:
+                        raster_x, raster_y = transform.transform(xs, np.full_like(xs, y), errcheck=True)
+                        rows, cols = rasterio.transform.rowcol(src.transform, raster_x, raster_y)
+                        rows, cols = np.asarray(rows), np.asarray(cols)
+                        inside = (rows >= 0) & (rows < src.height) & (cols >= 0) & (cols < src.width)
+                        values = np.full(res_x, src.nodata if src.nodata is not None else 0, dtype=data.dtype)
+                        values[inside] = data[rows[inside], cols[inside]]
+                        target_file.write(" ".join(str(value) for value in values) + "\n")
+                return target.to_epsg() or target, tuple(projected_bbox)
+
             crs_epsg = src.crs.to_epsg()
             if crs_epsg is None:
                 raise ValueError("Raster CRS has no valid EPSG code")

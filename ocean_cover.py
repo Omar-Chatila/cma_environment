@@ -29,7 +29,8 @@ def fetch_ocean_cover_tif(
     bbox
         Bounding box as ``(min_lon, min_lat, max_lon, max_lat)``.
     output_tif_path
-        Output GeoTIFF path. The saved raster is reprojected to the local UTM zone.
+        Output GeoTIFF path. The saved raster is reprojected to local UTM, or
+        to UPS when the bounding box reaches a polar cap.
     """
     if shapefile_path is None:
         shapefile_path = str(marine_cover_path())
@@ -119,6 +120,6 @@ def fetch_ocean_cover_tif(
     clipped_xds.rio.to_raster(output_tif_path, compress="LZW", dtype="uint8")
 
     print(f"Ocean cover data saved to {output_tif_path}")
-    print("Reprojecting to UTM zone...")
+    print("Reprojecting to local UTM/UPS CRS...")
     reproject_to_utm(output_tif_path, output_tif_path)
     return output_tif_path

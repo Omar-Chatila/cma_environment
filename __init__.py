@@ -3,6 +3,10 @@ from importlib import import_module
 
 _EXPORTS = {
     "RangeType": "api",
+    "ProjectionType": "crs",
+    "spherical_center_lonlat": "crs",
+    "ltmp_crs_for_lonlat": "crs",
+    "ltmp_crs_for_geodataframe": "crs",
     "annotate_study_pickle": "api",
     "bbox_utm": "crs",
     "bbox_to_discrete_space": "bounds",
@@ -37,6 +41,8 @@ _EXPORTS = {
     "marine_cover_path": "ocean_cover",
     "padded_bbox": "bounds",
     "padded_utm_bbox": "crs",
+    "projected_crs_for_geodataframe": "crs",
+    "projected_crs_for_lonlat": "crs",
     "reproject_to_utm": "crs",
     "sample_raster_at_points": "landcover",
     "padded_trajectory_collection_bbox": "landcover",

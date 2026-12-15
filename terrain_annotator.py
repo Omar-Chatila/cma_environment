@@ -8,7 +8,12 @@ import warnings
 
 import movingpandas as mpd
 
-from .crs import bbox_utm, grid_shape_from_bbox, traj_utm, utm_to_grid
+from .bounds import clamp_lonlat_bbox, padded_bbox
+from .crs import (
+    ProjectionType, _coerce_projection, _add_ltmp_columns,
+    projected_crs_for_geodataframe, ltmp_crs_for_geodataframe,
+    grid_shape_from_bbox, utm_to_grid,
+)
 from .landcover import (
     _add_utm_columns,
     land_water_classes,
@@ -37,7 +42,12 @@ def _lonlat_bounds(trajectory):
     df = trajectory.df
     if df.crs is None:
         raise ValueError("Trajectory data frame must have a CRS")
-    return tuple(float(value) for value in df.to_crs("EPSG:4326").total_bounds)
+    bounds = tuple(float(value) for value in df.to_crs("EPSG:4326").total_bounds)
+    if bounds[2] - bounds[0] > 180.0:
+        raise ValueError(
+            "environment rasters do not support a trajectory crossing the antimeridian"
+        )
+    return bounds
 
 
 def _remap_land_water_grid(path: Path) -> None:
@@ -59,10 +69,12 @@ def _prepare_environment_data(
     is_long_range: bool,
     resolution: int,
     output_directory: str | Path | None,
+    projection: ProjectionType | str = ProjectionType.UTM,
 ) -> dict[Any, _EnvironmentFiles]:
     if not isinstance(resolution, Integral) or isinstance(resolution, bool) or resolution < 1:
         raise ValueError("resolution must be a positive integer")
     resolution = int(resolution)
+    projection = _coerce_projection(projection)
 
     root = (
         Path("landcover")
@@ -80,22 +92,31 @@ def _prepare_environment_data(
         lat_span = max_lat - min_lat
         pad_lon = max(0.1 * lon_span, 1e-4)
         pad_lat = max(0.1 * lat_span, 1e-4)
-        coverage_bbox = (
-            min_lon - pad_lon,
-            min_lat - pad_lat,
-            max_lon + pad_lon,
-            max_lat + pad_lat,
+        coverage_bbox = clamp_lonlat_bbox(
+            (
+                min_lon - pad_lon,
+                min_lat - pad_lat,
+                max_lon + pad_lon,
+                max_lat + pad_lat,
+            )
         )
-        projected_bbox, _ = bbox_utm(trajectory)
+        target_crs = (
+            ltmp_crs_for_geodataframe(trajectory.df)
+            if projection is ProjectionType.LTMP
+            else projected_crs_for_geodataframe(trajectory.df)
+        )
+        projected = trajectory.df.to_crs(target_crs)
+        projected_bbox = padded_bbox(*projected.total_bounds, padding=0.1)
         nx, ny = grid_shape_from_bbox(projected_bbox, resolution)
+        if projection is ProjectionType.LTMP:
+            trajectory.df = _add_ltmp_columns(trajectory.df)
 
-        projected = traj_utm(trajectory)
         gx, gy = utm_to_grid(
             nx,
             ny,
             projected_bbox,
-            projected.df.geometry.x.to_numpy(),
-            projected.df.geometry.y.to_numpy(),
+            projected.geometry.x.to_numpy(),
+            projected.geometry.y.to_numpy(),
         )
         trajectory.df["grid_x"] = gx
         trajectory.df["grid_y"] = gy
@@ -106,7 +127,8 @@ def _prepare_environment_data(
             f"{min_lon:.2f}_{min_lat:.2f}_{max_lon:.2f}_{max_lat:.2f}"
         )
         raster_path = root / f"{base_name}.tif"
-        grid_path = root / f"{base_name}_{resolution}.txt"
+        projection_suffix = "_ltmp" if projection is ProjectionType.LTMP else ""
+        grid_path = root / f"{base_name}{projection_suffix}_{resolution}.txt"
 
         if not raster_path.exists():
             if is_long_range:
@@ -141,6 +163,8 @@ def _prepare_environment_data(
             max_lon=max_lon,
             max_lat=max_lat,
             output=str(grid_path),
+            target_crs=target_crs,
+            projected_bbox=projected_bbox,
         )
         if converted is None:
             raise RuntimeError(
@@ -159,6 +183,7 @@ def create_landcover_data_txt(
     is_long_range: bool = False,
     resolution: int = 200,
     out_directory: str | Path | None = None,
+    projection: ProjectionType | str = ProjectionType.UTM,
     **legacy_options,
 ) -> dict[Any, str]:
     """Create one projected environment grid per animal trajectory."""
@@ -178,6 +203,7 @@ def create_landcover_data_txt(
         is_long_range=is_long_range,
         resolution=resolution,
         output_directory=out_directory,
+        projection=projection,
     )
     return {trajectory_id: str(paths.grid) for trajectory_id, paths in files.items()}
 
@@ -190,12 +216,16 @@ def annotate_trajectory_collection_environment(
     output_directory: str | Path | None = None,
     add_utm: bool = True,
     inplace: bool = False,
+    projection: ProjectionType | str = ProjectionType.UTM,
 ):
     """
     Fetch, project, and annotate environmental cover independently per animal.
 
     Long-range trajectories use the packaged land polygons and are classified
     only as land or water. Local trajectories use ESA WorldCover classes.
+    ``projection`` selects the metric grid independently of this range choice.
+    LTMP always appends its coordinates and centre parameters; ``add_utm``
+    independently controls legacy UTM/UPS columns. Geometry/CRS are preserved.
     """
     collection = trajectories if inplace else deepcopy(trajectories)
     files = _prepare_environment_data(
@@ -203,6 +233,7 @@ def annotate_trajectory_collection_environment(
         is_long_range=is_long_range,
         resolution=resolution,
         output_directory=output_directory,
+        projection=projection,
     )
     class_lookup = land_water_classes if is_long_range else landcover_classes
 
@@ -252,6 +283,7 @@ def annotate_tcol_terrain(
     output_directory=None,
     add_utm=True,
     resolution=1000,
+    projection: ProjectionType | str = ProjectionType.UTM,
     **legacy_options,
 ):
     """Compatibility wrapper for :func:`annotate_trajectory_collection_environment`."""
@@ -283,5 +315,6 @@ def annotate_tcol_terrain(
         is_long_range=bool(is_long_range),
         resolution=resolution,
         output_directory=output_directory,
+        projection=projection,
         add_utm=add_utm,
     )
